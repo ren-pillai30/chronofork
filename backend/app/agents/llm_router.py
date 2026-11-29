@@ -74,12 +74,15 @@ def _call_gemini(messages: list[dict]) -> dict:
         if m["role"] == "user":
             contents.append(types.Content(role="user", parts=[types.Part.from_text(text=m["content"])]))
         elif m["role"] == "assistant":
-            parts = []
-            if m.get("content"):
-                parts.append(types.Part.from_text(text=m["content"]))
-            for tc in m.get("tool_calls", []):
-                parts.append(types.Part.from_function_call(name=tc["name"], args=tc["args"]))
-            contents.append(types.Content(role="model", parts=parts))
+            if m.get("gemini_content"):
+                contents.append(types.Content.model_validate(m["gemini_content"]))
+            else:
+                parts = []
+                if m.get("content"):
+                    parts.append(types.Part.from_text(text=m["content"]))
+                for tc in m.get("tool_calls", []):
+                    parts.append(types.Part.from_function_call(name=tc["name"], args=tc["args"]))
+                contents.append(types.Content(role="model", parts=parts))
         elif m["role"] == "tool":
             contents.append(
                 types.Content(
@@ -98,9 +101,16 @@ def _call_gemini(messages: list[dict]) -> dict:
             temperature=0.2,
         ),
     )
+    candidate_content = res.candidates[0].content
+    text_parts = [p.text for p in (candidate_content.parts or []) if getattr(p, "text", None)]
     tool_calls = [{"id": f"call_{i}", "name": fc.name, "args": dict(fc.args)} for i, fc in enumerate(res.function_calls or [])]
     tokens = getattr(res.usage_metadata, "total_token_count", 0) or 0
-    return {"content": res.text or "", "tool_calls": tool_calls, "tokens_used": tokens}
+    return {
+        "content": "\n".join(text_parts),
+        "tool_calls": tool_calls,
+        "tokens_used": tokens,
+        "gemini_content": candidate_content.model_dump(mode="json", exclude_none=True),
+    }
 
 def _call_groq(messages: list[dict]) -> dict:
     client = Groq(api_key=os.environ["GROQ_API_KEY"], timeout=25.0)
