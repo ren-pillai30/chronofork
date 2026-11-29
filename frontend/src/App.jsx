@@ -16,15 +16,20 @@ import '@xyflow/react/dist/style.css';
 import dagre from 'dagre';
 import {
   Activity,
+  AlertTriangle,
   Bot,
+  CheckCircle2,
   Clock,
   Cpu,
   GitBranch,
+  Hand,
   Loader2,
   Play,
+  ShieldAlert,
   Terminal,
   User,
   Wrench,
+  XCircle,
 } from 'lucide-react';
 
 const API_BASE = 'http://127.0.0.1:8000';
@@ -68,13 +73,13 @@ function layoutTree(rawNodes, selectedId, pendingStep) {
         target: n.id,
         animated: isPending,
         style: {
-          stroke: isPending ? '#38bdf8' : isFork ? '#f59e0b' : '#52525b',
-          strokeWidth: isPending || isFork ? 2 : 1.5,
+          stroke: isPending ? '#38bdf8' : n.is_fault_injected ? '#ef4444' : isFork ? '#f59e0b' : '#52525b',
+          strokeWidth: isPending || isFork || n.is_fault_injected ? 2 : 1.5,
           strokeDasharray: isPending ? '5 5' : undefined,
         },
         markerEnd: {
           type: MarkerType.ArrowClosed,
-          color: isPending ? '#38bdf8' : isFork ? '#f59e0b' : '#52525b',
+          color: isPending ? '#38bdf8' : n.is_fault_injected ? '#ef4444' : isFork ? '#f59e0b' : '#52525b',
         },
       });
     }
@@ -97,7 +102,7 @@ function layoutTree(rawNodes, selectedId, pendingStep) {
 
 function DagNode({ data }) {
   const { raw, selected } = data;
-  const { node_type, branch_label, provider, payload, id, depth } = raw;
+  const { node_type, branch_label, provider, payload, id, depth, is_fault_injected } = raw;
 
   if (node_type === 'pending') {
     return (
@@ -129,7 +134,11 @@ function DagNode({ data }) {
   let border = 'border-zinc-700 bg-zinc-900';
   let Icon = User;
 
-  if (node_type === 'tool') {
+  if (is_fault_injected) {
+    badge = `FAULT (${payload?.name || 'TOOL'})`;
+    border = 'border-red-600/90 bg-red-950/30';
+    Icon = AlertTriangle;
+  } else if (node_type === 'tool') {
     badge = payload?.name || 'TOOL';
     border = 'border-emerald-800/80 bg-zinc-900';
     Icon = Wrench;
@@ -158,7 +167,7 @@ function DagNode({ data }) {
     >
       <Handle type="target" position={Position.Top} className="!bg-zinc-500 !w-2 !h-2" />
       <div className="flex items-center justify-between gap-1.5 text-[10px] font-mono uppercase tracking-wider text-zinc-400">
-        <span className="flex items-center gap-1 truncate text-zinc-200 font-semibold">
+        <span className={`flex items-center gap-1 truncate font-semibold ${is_fault_injected ? 'text-red-300' : 'text-zinc-200'}`}>
           <Icon className="w-3 h-3 shrink-0" />
           <span className="truncate">{badge}</span>
         </span>
@@ -203,6 +212,14 @@ function CanvasWorkspace() {
   const [provider, setProvider] = useState('groq');
   const [forkPrompt, setForkPrompt] = useState('');
   const [forkProvider, setForkProvider] = useState('gemini');
+
+  // Milestone 4: Chaos Fault Injection & HITL Breakpoints
+  const [faultTool, setFaultTool] = useState('');
+  const [faultType, setFaultType] = useState('429');
+  const [pauseOnTools, setPauseOnTools] = useState(false);
+  const [breakpointData, setBreakpointData] = useState(null);
+  const [editedArgsJson, setEditedArgsJson] = useState('');
+
   const [isStreaming, setIsStreaming] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
 
@@ -224,6 +241,7 @@ function CanvasWorkspace() {
     if (!sessionId) return;
     setErrorMsg('');
     setPendingStep(null);
+    setBreakpointData(null);
     const res = await fetch(`${API_BASE}/api/sessions/${sessionId}/tree`);
     if (!res.ok) return;
     const data = await res.json();
@@ -254,6 +272,7 @@ function CanvasWorkspace() {
     setIsStreaming(true);
     setErrorMsg('');
     setPendingStep(null);
+    setBreakpointData(null);
     if (resetTree) {
       setRawNodes([]);
       setSelectedNodeId(null);
@@ -302,6 +321,11 @@ function CanvasWorkspace() {
             setPendingStep(null);
             setRawNodes((prev) => [...prev, parsed]);
             setSelectedNodeId(parsed.id);
+          } else if (eventType === 'breakpoint_paused') {
+            setPendingStep(null);
+            setBreakpointData(parsed);
+            setEditedArgsJson(JSON.stringify(parsed.tool_calls, null, 2));
+            setSelectedNodeId(parsed.node_id);
           } else if (eventType === 'done') {
             setPendingStep(null);
           } else if (eventType === 'error') {
@@ -322,7 +346,17 @@ function CanvasWorkspace() {
   const handleStartRun = (e) => {
     e.preventDefault();
     if (!prompt.trim() || isStreaming) return;
-    consumeSseStream(`${API_BASE}/api/sessions/stream`, { prompt: prompt.trim(), provider }, true);
+    consumeSseStream(
+      `${API_BASE}/api/sessions/stream`,
+      {
+        prompt: prompt.trim(),
+        provider,
+        fault_tool: faultTool || null,
+        fault_type: faultTool ? faultType : null,
+        pause_on_tools: pauseOnTools,
+      },
+      true
+    );
     setPrompt('');
   };
 
@@ -335,10 +369,53 @@ function CanvasWorkspace() {
         parent_node_id: selectedNodeId,
         prompt: forkPrompt.trim(),
         provider: forkProvider,
+        fault_tool: faultTool || null,
+        fault_type: faultTool ? faultType : null,
+        pause_on_tools: pauseOnTools,
       },
       false
     );
     setForkPrompt('');
+  };
+
+  const handleResumeBreakpoint = (rejectAll = false) => {
+    if (!breakpointData || isStreaming) return;
+    let parsedCalls;
+    try {
+      parsedCalls = JSON.parse(editedArgsJson);
+      if (rejectAll) {
+        parsedCalls = parsedCalls.map((tc) => ({
+          ...tc,
+          rejected: true,
+          reject_reason: 'Blocked by human operator during HITL review.',
+        }));
+      }
+    } catch {
+      setErrorMsg('Invalid JSON in edited tool arguments.');
+      return;
+    }
+
+    // Update local node preview immediately with edited args
+    setRawNodes((prev) =>
+      prev.map((n) =>
+        n.id === breakpointData.node_id
+          ? { ...n, payload: { ...n.payload, tool_calls: parsedCalls } }
+          : n
+      )
+    );
+
+    consumeSseStream(
+      `${API_BASE}/api/sessions/${breakpointData.session_id}/resume/stream`,
+      {
+        node_id: breakpointData.node_id,
+        provider: breakpointData.provider,
+        approved_tool_calls: parsedCalls,
+        fault_tool: faultTool || null,
+        fault_type: faultTool ? faultType : null,
+        pause_on_tools: pauseOnTools,
+      },
+      false
+    );
   };
 
   const selectedNode = useMemo(
@@ -348,8 +425,9 @@ function CanvasWorkspace() {
 
   return (
     <div className="h-screen w-screen flex flex-col bg-zinc-950 text-zinc-100 overflow-hidden">
-      <header className="border-b border-zinc-800 bg-zinc-900/90 px-4 py-3 flex flex-wrap items-center gap-3">
-        <div className="flex items-center gap-2 mr-2">
+      {/* Primary Top Bar */}
+      <header className="border-b border-zinc-800 bg-zinc-900/90 px-4 py-2.5 flex flex-wrap items-center gap-3">
+        <div className="flex items-center gap-2 mr-1">
           <GitBranch className="w-5 h-5 text-amber-400" />
           <span className="font-mono font-bold tracking-tight text-sm">CHRONOFORK</span>
         </div>
@@ -357,7 +435,7 @@ function CanvasWorkspace() {
         <select
           value={activeSession?.id || ''}
           onChange={(e) => loadSessionTree(e.target.value)}
-          className="bg-zinc-950 border border-zinc-700 rounded px-2.5 py-1.5 text-xs text-zinc-200 max-w-[220px]"
+          className="bg-zinc-950 border border-zinc-700 rounded px-2.5 py-1.5 text-xs text-zinc-200 max-w-[200px]"
         >
           <option value="" disabled>
             Load saved tree ({sessions.length})
@@ -369,7 +447,7 @@ function CanvasWorkspace() {
           ))}
         </select>
 
-        <form onSubmit={handleStartRun} className="flex-1 flex items-center gap-2 min-w-[300px]">
+        <form onSubmit={handleStartRun} className="flex-1 flex items-center gap-2 min-w-[280px]">
           <input
             type="text"
             value={prompt}
@@ -396,6 +474,49 @@ function CanvasWorkspace() {
         </form>
       </header>
 
+      {/* Chaos Fault Injection & HITL Controls Bar */}
+      <div className="border-b border-zinc-800/90 bg-zinc-950 px-4 py-1.5 flex flex-wrap items-center justify-between gap-4 text-xs font-mono">
+        <div className="flex items-center gap-2">
+          <ShieldAlert className={`w-3.5 h-3.5 ${faultTool ? 'text-red-400' : 'text-zinc-500'}`} />
+          <span className="text-zinc-400">CHAOS FAULT:</span>
+          <select
+            value={faultTool}
+            onChange={(e) => setFaultTool(e.target.value)}
+            className="bg-zinc-900 border border-zinc-700 rounded px-2 py-0.5 text-[11px] text-zinc-200"
+          >
+            <option value="">None (Healthy Tools)</option>
+            <option value="get_weather_and_places">get_weather_and_places</option>
+            <option value="web_search">web_search</option>
+            <option value="fetch_webpage">fetch_webpage</option>
+            <option value="calculate_math">calculate_math</option>
+          </select>
+          {faultTool && (
+            <select
+              value={faultType}
+              onChange={(e) => setFaultType(e.target.value)}
+              className="bg-red-950/60 border border-red-700/70 rounded px-2 py-0.5 text-[11px] text-red-200"
+            >
+              <option value="429">429 Rate Limit</option>
+              <option value="503">503 Timeout</option>
+              <option value="corrupt">Corrupt Payload</option>
+            </select>
+          )}
+        </div>
+
+        <label className="flex items-center gap-2 cursor-pointer select-none">
+          <input
+            type="checkbox"
+            checked={pauseOnTools}
+            onChange={(e) => setPauseOnTools(e.target.checked)}
+            className="accent-amber-500"
+          />
+          <Hand className={`w-3.5 h-3.5 ${pauseOnTools ? 'text-amber-400' : 'text-zinc-500'}`} />
+          <span className={pauseOnTools ? 'text-amber-300' : 'text-zinc-400'}>
+            HITL Breakpoint (Pause Before Tool Execution)
+          </span>
+        </label>
+      </div>
+
       {pendingStep && (
         <div className="bg-sky-950/70 border-b border-sky-800/70 px-4 py-1.5 text-xs text-sky-200 font-mono flex items-center gap-2">
           <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400" />
@@ -409,13 +530,16 @@ function CanvasWorkspace() {
         </div>
       )}
 
+      {/* Main Split Workspace */}
       <div className="flex-1 flex overflow-hidden">
         <div className="flex-1 relative">
           {rawNodes.length === 0 ? (
             <div className="h-full flex flex-col items-center justify-center text-zinc-500 text-xs font-mono gap-2 p-6 text-center">
               <Terminal className="w-8 h-8 text-zinc-700" />
               <p>Submit a prompt above or load a saved CoW tree from the dropdown.</p>
-              <p className="text-zinc-600">Watch nodes stream onto the graph live, then click any node to fork.</p>
+              <p className="text-zinc-600">
+                Toggle Chaos Faults or HITL Breakpoints to test agent self-healing and human approval gates.
+              </p>
             </div>
           ) : (
             <ReactFlow
@@ -437,17 +561,66 @@ function CanvasWorkspace() {
           )}
         </div>
 
-        <aside className="w-[400px] border-l border-zinc-800 bg-zinc-900/60 flex flex-col overflow-hidden">
-          {selectedNode ? (
+        {/* Right Inspector & HITL / Fork Drawer */}
+        <aside className="w-[410px] border-l border-zinc-800 bg-zinc-900/60 flex flex-col overflow-hidden">
+          {breakpointData ? (
+            <div className="flex-1 flex flex-col p-4 bg-amber-950/20 overflow-y-auto space-y-3">
+              <div className="flex items-center justify-between border-b border-amber-700/40 pb-2.5">
+                <span className="font-mono text-xs font-bold text-amber-400 flex items-center gap-1.5">
+                  <Hand className="w-4 h-4" />
+                  HITL BREAKPOINT PAUSED
+                </span>
+                <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-amber-900/60 text-amber-200">
+                  #{breakpointData.node_id}
+                </span>
+              </div>
+              <p className="text-xs text-zinc-300 leading-relaxed">
+                Execution is halted before running the planned tool call(s). Inspect or edit the JSON arguments below, then approve or reject.
+              </p>
+              <textarea
+                rows={10}
+                value={editedArgsJson}
+                onChange={(e) => setEditedArgsJson(e.target.value)}
+                className="w-full bg-zinc-950 border border-amber-600/60 rounded p-2.5 font-mono text-[11px] text-sky-300 focus:outline-none"
+              />
+              <div className="flex items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => handleResumeBreakpoint(false)}
+                  disabled={isStreaming}
+                  className="flex-1 flex items-center justify-center gap-1.5 bg-emerald-500 hover:bg-emerald-400 text-zinc-950 font-semibold text-xs py-2 rounded cursor-pointer"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  Approve & Resume
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleResumeBreakpoint(true)}
+                  disabled={isStreaming}
+                  className="flex items-center justify-center gap-1.5 bg-red-600 hover:bg-red-500 text-white font-semibold text-xs px-3 py-2 rounded cursor-pointer"
+                >
+                  <XCircle className="w-3.5 h-3.5" />
+                  Reject
+                </button>
+              </div>
+            </div>
+          ) : selectedNode ? (
             <>
               <div className="p-4 border-b border-zinc-800">
                 <div className="flex items-center justify-between">
                   <span className="font-mono text-xs font-bold text-amber-400">
                     NODE #{selectedNode.id}
                   </span>
-                  <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-zinc-800 text-zinc-300">
-                    {selectedNode.branch_label} · depth {selectedNode.depth}
-                  </span>
+                  <div className="flex items-center gap-1.5">
+                    {selectedNode.is_fault_injected && (
+                      <span className="font-mono text-[10px] px-1.5 py-0.5 rounded bg-red-950 text-red-300 border border-red-700">
+                        FAULT INJECTED
+                      </span>
+                    )}
+                    <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-zinc-800 text-zinc-300">
+                      {selectedNode.branch_label} · d={selectedNode.depth}
+                    </span>
+                  </div>
                 </div>
                 <div className="mt-2 flex items-center gap-4 text-[11px] font-mono text-zinc-400">
                   <span className="flex items-center gap-1">

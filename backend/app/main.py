@@ -5,12 +5,13 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.stream_runner import serialize_node, stream_from_node
 from app.db.models import ExecutionNode, ResearchSession, SessionLocal, init_db
 from app.db.tree_store import append_node, create_session, get_session_tree
 
-app = FastAPI(title="ChronoFork API", version="0.3.0")
+app = FastAPI(title="ChronoFork API", version="0.4.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -33,13 +34,27 @@ def get_db():
 
 class StartSessionRequest(BaseModel):
     prompt: str = Field(..., min_length=1, max_length=2000)
-    provider: str = Field(default="gemini", pattern="^(gemini|groq)$")
+    provider: str = Field(default="groq", pattern="^(gemini|groq)$")
+    fault_tool: str | None = None
+    fault_type: str | None = None
+    pause_on_tools: bool = False
 
 class ForkRequest(BaseModel):
     parent_node_id: str = Field(..., min_length=4, max_length=16)
     prompt: str = Field(..., min_length=1, max_length=2000)
-    provider: str = Field(default="groq", pattern="^(gemini|groq)$")
+    provider: str = Field(default="gemini", pattern="^(gemini|groq)$")
     branch_label: str | None = None
+    fault_tool: str | None = None
+    fault_type: str | None = None
+    pause_on_tools: bool = False
+
+class ResumeRequest(BaseModel):
+    node_id: str = Field(..., min_length=4, max_length=16)
+    provider: str = Field(default="groq", pattern="^(gemini|groq)$")
+    approved_tool_calls: list[dict]
+    fault_tool: str | None = None
+    fault_type: str | None = None
+    pause_on_tools: bool = False
 
 @app.get("/api/health")
 def health():
@@ -82,7 +97,16 @@ def start_session_stream(req: StartSessionRequest, db: Session = Depends(get_db)
             "root_node": serialize_node(root),
         }
         yield f"event: session_created\ndata: {json.dumps(init_payload)}\n\n"
-        yield from stream_from_node(db, session.id, root.id, branch_label="main", provider=req.provider)
+        yield from stream_from_node(
+            db,
+            session.id,
+            root.id,
+            branch_label="main",
+            provider=req.provider,
+            fault_tool=req.fault_tool,
+            fault_type=req.fault_type,
+            pause_on_tools=req.pause_on_tools,
+        )
 
     return StreamingResponse(
         event_gen(),
@@ -111,7 +135,54 @@ def fork_session_stream(session_id: str, req: ForkRequest, db: Session = Depends
 
     def event_gen():
         yield f"event: node_created\ndata: {json.dumps(serialize_node(fork_root))}\n\n"
-        yield from stream_from_node(db, session_id, fork_root.id, branch_label=label, provider=req.provider)
+        yield from stream_from_node(
+            db,
+            session_id,
+            fork_root.id,
+            branch_label=label,
+            provider=req.provider,
+            fault_tool=req.fault_tool,
+            fault_type=req.fault_type,
+            pause_on_tools=req.pause_on_tools,
+        )
+
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+@app.post("/api/sessions/{session_id}/resume/stream")
+def resume_session_stream(session_id: str, req: ResumeRequest, db: Session = Depends(get_db)):
+    session = db.get(ResearchSession, session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    paused_node = db.get(ExecutionNode, req.node_id)
+    if not paused_node or paused_node.session_id != session_id or paused_node.node_type != "assistant":
+        raise HTTPException(status_code=400, detail="Invalid paused assistant node")
+
+    # Sync any operator-edited arguments back onto the assistant node's tool_calls
+    updated_payload = dict(paused_node.payload)
+    updated_payload["tool_calls"] = [
+        {"id": tc["id"], "name": tc["name"], "args": tc.get("args", {})}
+        for tc in req.approved_tool_calls
+    ]
+    paused_node.payload = updated_payload
+    flag_modified(paused_node, "payload")
+    db.commit()
+
+    def event_gen():
+        yield from stream_from_node(
+            db,
+            session_id,
+            paused_node.id,
+            branch_label=paused_node.branch_label,
+            provider=req.provider,
+            fault_tool=req.fault_tool,
+            fault_type=req.fault_type,
+            pause_on_tools=req.pause_on_tools,
+            approved_tool_calls=req.approved_tool_calls,
+        )
 
     return StreamingResponse(
         event_gen(),
