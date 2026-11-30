@@ -22,6 +22,7 @@ import {
   Clock,
   Cpu,
   GitBranch,
+  GitCompareArrows,
   Hand,
   Loader2,
   Play,
@@ -36,7 +37,7 @@ const API_BASE = 'http://127.0.0.1:8000';
 const NODE_WIDTH = 260;
 const NODE_HEIGHT = 96;
 
-function layoutTree(rawNodes, selectedId, pendingStep) {
+function layoutTree(rawNodes, selectedId, pendingStep, lcaHighlight) {
   const allNodes = [...rawNodes];
   if (pendingStep && rawNodes.some((n) => n.id === pendingStep.parent_id)) {
     const parent = rawNodes.find((n) => n.id === pendingStep.parent_id);
@@ -61,25 +62,41 @@ function layoutTree(rawNodes, selectedId, pendingStep) {
     g.setNode(n.id, { width: NODE_WIDTH, height: NODE_HEIGHT });
   });
 
+  const pathASet = new Set(lcaHighlight?.pathA || []);
+  const pathBSet = new Set(lcaHighlight?.pathB || []);
+
   const edges = [];
   allNodes.forEach((n) => {
     if (n.parent_id) {
       g.setEdge(n.parent_id, n.id);
       const isPending = n.id === '__pending__';
       const isFork = n.branch_label !== 'main';
+      const inDiffA = pathASet.has(n.id);
+      const inDiffB = pathBSet.has(n.id);
+
+      let strokeColor = isPending
+        ? '#38bdf8'
+        : n.is_fault_injected
+        ? '#ef4444'
+        : isFork
+        ? '#f59e0b'
+        : '#52525b';
+      if (inDiffA) strokeColor = '#38bdf8';
+      if (inDiffB) strokeColor = '#f59e0b';
+
       edges.push({
         id: `${n.parent_id}-${n.id}`,
         source: n.parent_id,
         target: n.id,
-        animated: isPending,
+        animated: isPending || inDiffA || inDiffB,
         style: {
-          stroke: isPending ? '#38bdf8' : n.is_fault_injected ? '#ef4444' : isFork ? '#f59e0b' : '#52525b',
-          strokeWidth: isPending || isFork || n.is_fault_injected ? 2 : 1.5,
+          stroke: strokeColor,
+          strokeWidth: isPending || isFork || n.is_fault_injected || inDiffA || inDiffB ? 2.2 : 1.5,
           strokeDasharray: isPending ? '5 5' : undefined,
         },
         markerEnd: {
           type: MarkerType.ArrowClosed,
-          color: isPending ? '#38bdf8' : n.is_fault_injected ? '#ef4444' : isFork ? '#f59e0b' : '#52525b',
+          color: strokeColor,
         },
       });
     }
@@ -89,11 +106,19 @@ function layoutTree(rawNodes, selectedId, pendingStep) {
 
   const nodes = allNodes.map((n) => {
     const pos = g.node(n.id);
+    const diffRole =
+      lcaHighlight?.lcaId === n.id
+        ? 'LCA'
+        : pathASet.has(n.id)
+        ? 'A'
+        : pathBSet.has(n.id)
+        ? 'B'
+        : null;
     return {
       id: n.id,
       type: 'dagNode',
       position: { x: pos.x - NODE_WIDTH / 2, y: pos.y - NODE_HEIGHT / 2 },
-      data: { raw: n, selected: n.id === selectedId },
+      data: { raw: n, selected: n.id === selectedId, diffRole },
     };
   });
 
@@ -101,7 +126,7 @@ function layoutTree(rawNodes, selectedId, pendingStep) {
 }
 
 function DagNode({ data }) {
-  const { raw, selected } = data;
+  const { raw, selected, diffRole } = data;
   const { node_type, branch_label, provider, payload, id, depth, is_fault_injected } = raw;
 
   if (node_type === 'pending') {
@@ -152,6 +177,11 @@ function DagNode({ data }) {
     Icon = Bot;
   }
 
+  let ringClass = selected ? 'ring-2 ring-amber-400 border-amber-400' : 'hover:border-zinc-500';
+  if (diffRole === 'LCA') ringClass = 'ring-2 ring-purple-400 border-purple-400';
+  else if (diffRole === 'A') ringClass = 'ring-2 ring-sky-400 border-sky-400';
+  else if (diffRole === 'B') ringClass = 'ring-2 ring-amber-400 border-amber-400';
+
   const preview =
     node_type === 'tool'
       ? (payload?.content || '').slice(0, 72)
@@ -160,26 +190,37 @@ function DagNode({ data }) {
       : (payload?.content || '').slice(0, 72);
 
   return (
-    <div
-      className={`w-[260px] rounded-lg border px-3 py-2.5 text-left shadow-md transition ${border} ${
-        selected ? 'ring-2 ring-amber-400 border-amber-400' : 'hover:border-zinc-500'
-      }`}
-    >
+    <div className={`w-[260px] rounded-lg border px-3 py-2.5 text-left shadow-md transition ${border} ${ringClass}`}>
       <Handle type="target" position={Position.Top} className="!bg-zinc-500 !w-2 !h-2" />
       <div className="flex items-center justify-between gap-1.5 text-[10px] font-mono uppercase tracking-wider text-zinc-400">
         <span className={`flex items-center gap-1 truncate font-semibold ${is_fault_injected ? 'text-red-300' : 'text-zinc-200'}`}>
           <Icon className="w-3 h-3 shrink-0" />
           <span className="truncate">{badge}</span>
         </span>
-        <span
-          className={`px-1.5 py-0.5 rounded text-[9px] shrink-0 ${
-            branch_label === 'main'
-              ? 'bg-zinc-800 text-zinc-300'
-              : 'bg-amber-950/90 text-amber-300 border border-amber-700/50'
-          }`}
-        >
-          {branch_label}
-        </span>
+        <div className="flex items-center gap-1 shrink-0">
+          {diffRole && (
+            <span
+              className={`px-1.5 py-0.5 rounded text-[9px] font-bold ${
+                diffRole === 'LCA'
+                  ? 'bg-purple-900 text-purple-200'
+                  : diffRole === 'A'
+                  ? 'bg-sky-900 text-sky-200'
+                  : 'bg-amber-900 text-amber-200'
+              }`}
+            >
+              {diffRole}
+            </span>
+          )}
+          <span
+            className={`px-1.5 py-0.5 rounded text-[9px] ${
+              branch_label === 'main'
+                ? 'bg-zinc-800 text-zinc-300'
+                : 'bg-amber-950/90 text-amber-300 border border-amber-700/50'
+            }`}
+          >
+            {branch_label}
+          </span>
+        </div>
       </div>
 
       <p className="mt-1.5 text-xs text-zinc-300 line-clamp-2 leading-snug">
@@ -213,12 +254,18 @@ function CanvasWorkspace() {
   const [forkPrompt, setForkPrompt] = useState('');
   const [forkProvider, setForkProvider] = useState('gemini');
 
-  // Milestone 4: Chaos Fault Injection & HITL Breakpoints
+  // Chaos Fault Injection & HITL Breakpoints
   const [faultTool, setFaultTool] = useState('');
   const [faultType, setFaultType] = useState('429');
   const [pauseOnTools, setPauseOnTools] = useState(false);
   const [breakpointData, setBreakpointData] = useState(null);
   const [editedArgsJson, setEditedArgsJson] = useState('');
+
+  // Milestone 5: LCA Branch Diff State
+  const [drawerTab, setDrawerTab] = useState('inspect'); // 'inspect' | 'diff'
+  const [diffNodeA, setDiffNodeA] = useState('');
+  const [diffNodeB, setDiffNodeB] = useState('');
+  const [diffResult, setDiffResult] = useState(null);
 
   const [isStreaming, setIsStreaming] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
@@ -227,6 +274,12 @@ function CanvasWorkspace() {
   const [edges, setEdges, onEdgesChange] = useEdgesState([]);
 
   const nodeTypes = useMemo(() => ({ dagNode: DagNode }), []);
+
+  // Compute leaf nodes (nodes that have no children in the DAG) for quick diff selection
+  const leafNodes = useMemo(() => {
+    const parentIds = new Set(rawNodes.map((n) => n.parent_id).filter(Boolean));
+    return rawNodes.filter((n) => !parentIds.has(n.id));
+  }, [rawNodes]);
 
   const fetchSessions = useCallback(async () => {
     try {
@@ -242,6 +295,7 @@ function CanvasWorkspace() {
     setErrorMsg('');
     setPendingStep(null);
     setBreakpointData(null);
+    setDiffResult(null);
     const res = await fetch(`${API_BASE}/api/sessions/${sessionId}/tree`);
     if (!res.ok) return;
     const data = await res.json();
@@ -256,8 +310,60 @@ function CanvasWorkspace() {
     fetchSessions();
   }, [fetchSessions]);
 
+  // Auto-populate default Branch A and Branch B leaves when tree updates
   useEffect(() => {
-    const { nodes: laidOutNodes, edges: laidOutEdges } = layoutTree(rawNodes, selectedNodeId, pendingStep);
+    if (leafNodes.length >= 2) {
+      setDiffNodeA((prev) => (leafNodes.some((l) => l.id === prev) ? prev : leafNodes[0].id));
+      setDiffNodeB((prev) =>
+        leafNodes.some((l) => l.id === prev && prev !== leafNodes[0].id)
+          ? prev
+          : leafNodes[leafNodes.length - 1].id
+      );
+    } else if (leafNodes.length === 1) {
+      setDiffNodeA(leafNodes[0].id);
+      setDiffNodeB(leafNodes[0].id);
+    }
+  }, [leafNodes]);
+
+  const runLcaDiff = useCallback(async () => {
+    if (!activeSession || !diffNodeA || !diffNodeB) return;
+    setErrorMsg('');
+    try {
+      const res = await fetch(
+        `${API_BASE}/api/sessions/${activeSession.id}/diff?node_a=${diffNodeA}&node_b=${diffNodeB}`
+      );
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || `HTTP ${res.status}`);
+      }
+      setDiffResult(await res.json());
+    } catch (err) {
+      setErrorMsg(err.message || 'Failed to compute LCA diff');
+    }
+  }, [activeSession, diffNodeA, diffNodeB]);
+
+  useEffect(() => {
+    if (drawerTab === 'diff' && activeSession && diffNodeA && diffNodeB) {
+      runLcaDiff();
+    }
+  }, [drawerTab, activeSession, diffNodeA, diffNodeB, runLcaDiff]);
+
+  const lcaHighlight = useMemo(() => {
+    if (drawerTab !== 'diff' || !diffResult) return null;
+    return {
+      lcaId: diffResult.lca_node.id,
+      pathA: diffResult.branch_a.node_ids,
+      pathB: diffResult.branch_b.node_ids,
+    };
+  }, [drawerTab, diffResult]);
+
+  useEffect(() => {
+    const { nodes: laidOutNodes, edges: laidOutEdges } = layoutTree(
+      rawNodes,
+      selectedNodeId,
+      pendingStep,
+      lcaHighlight
+    );
     setNodes(laidOutNodes);
     setEdges(laidOutEdges);
     if (laidOutNodes.length > 0) {
@@ -266,13 +372,15 @@ function CanvasWorkspace() {
       }, 40);
       return () => clearTimeout(timer);
     }
-  }, [rawNodes, selectedNodeId, pendingStep, setNodes, setEdges, fitView]);
+  }, [rawNodes, selectedNodeId, pendingStep, lcaHighlight, setNodes, setEdges, fitView]);
 
   async function consumeSseStream(url, body, resetTree = false) {
     setIsStreaming(true);
     setErrorMsg('');
     setPendingStep(null);
     setBreakpointData(null);
+    setDiffResult(null);
+    setDrawerTab('inspect');
     if (resetTree) {
       setRawNodes([]);
       setSelectedNodeId(null);
@@ -395,7 +503,6 @@ function CanvasWorkspace() {
       return;
     }
 
-    // Update local node preview immediately with edited args
     setRawNodes((prev) =>
       prev.map((n) =>
         n.id === breakpointData.node_id
@@ -538,7 +645,7 @@ function CanvasWorkspace() {
               <Terminal className="w-8 h-8 text-zinc-700" />
               <p>Submit a prompt above or load a saved CoW tree from the dropdown.</p>
               <p className="text-zinc-600">
-                Toggle Chaos Faults or HITL Breakpoints to test agent self-healing and human approval gates.
+                Fork branches from any node, then switch to LCA Diff to compare trajectories.
               </p>
             </div>
           ) : (
@@ -549,7 +656,10 @@ function CanvasWorkspace() {
               onNodesChange={onNodesChange}
               onEdgesChange={onEdgesChange}
               onNodeClick={(_, node) => {
-                if (node.id !== '__pending__') setSelectedNodeId(node.id);
+                if (node.id !== '__pending__') {
+                  setSelectedNodeId(node.id);
+                  if (!breakpointData) setDrawerTab('inspect');
+                }
               }}
               fitView
               colorMode="dark"
@@ -561,8 +671,37 @@ function CanvasWorkspace() {
           )}
         </div>
 
-        {/* Right Inspector & HITL / Fork Drawer */}
-        <aside className="w-[410px] border-l border-zinc-800 bg-zinc-900/60 flex flex-col overflow-hidden">
+        {/* Right Sidebar: Mode Switcher + Inspector / HITL / LCA Diff */}
+        <aside className="w-[430px] border-l border-zinc-800 bg-zinc-900/60 flex flex-col overflow-hidden">
+          {!breakpointData && rawNodes.length > 0 && (
+            <div className="grid grid-cols-2 border-b border-zinc-800 bg-zinc-950/80 font-mono text-xs">
+              <button
+                type="button"
+                onClick={() => setDrawerTab('inspect')}
+                className={`py-2.5 flex items-center justify-center gap-1.5 border-b-2 cursor-pointer transition ${
+                  drawerTab === 'inspect'
+                    ? 'border-amber-400 text-amber-300 bg-zinc-900/60'
+                    : 'border-transparent text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                <Activity className="w-3.5 h-3.5" />
+                Node & Fork
+              </button>
+              <button
+                type="button"
+                onClick={() => setDrawerTab('diff')}
+                className={`py-2.5 flex items-center justify-center gap-1.5 border-b-2 cursor-pointer transition ${
+                  drawerTab === 'diff'
+                    ? 'border-purple-400 text-purple-300 bg-zinc-900/60'
+                    : 'border-transparent text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                <GitCompareArrows className="w-3.5 h-3.5" />
+                LCA Branch Diff
+              </button>
+            </div>
+          )}
+
           {breakpointData ? (
             <div className="flex-1 flex flex-col p-4 bg-amber-950/20 overflow-y-auto space-y-3">
               <div className="flex items-center justify-between border-b border-amber-700/40 pb-2.5">
@@ -603,6 +742,122 @@ function CanvasWorkspace() {
                   Reject
                 </button>
               </div>
+            </div>
+          ) : drawerTab === 'diff' && rawNodes.length > 0 ? (
+            <div className="flex-1 overflow-y-auto p-4 space-y-3 text-xs">
+              <div className="grid grid-cols-2 gap-2 font-mono">
+                <div>
+                  <label className="block text-[10px] text-sky-400 mb-1">BRANCH A LEAF</label>
+                  <select
+                    value={diffNodeA}
+                    onChange={(e) => setDiffNodeA(e.target.value)}
+                    className="w-full bg-zinc-950 border border-sky-700/70 rounded px-2 py-1.5 text-[11px] text-zinc-200"
+                  >
+                    {(leafNodes.length ? leafNodes : rawNodes).map((n) => (
+                      <option key={n.id} value={n.id}>
+                        #{n.id} ({n.branch_label} · d={n.depth})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[10px] text-amber-400 mb-1">BRANCH B LEAF</label>
+                  <select
+                    value={diffNodeB}
+                    onChange={(e) => setDiffNodeB(e.target.value)}
+                    className="w-full bg-zinc-950 border border-amber-700/70 rounded px-2 py-1.5 text-[11px] text-zinc-200"
+                  >
+                    {(leafNodes.length ? leafNodes : rawNodes).map((n) => (
+                      <option key={n.id} value={n.id}>
+                        #{n.id} ({n.branch_label} · d={n.depth})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              {diffResult && (
+                <>
+                  <div className="rounded border border-purple-700/60 bg-purple-950/25 p-2.5 font-mono">
+                    <div className="flex items-center justify-between text-[11px] text-purple-300 font-semibold">
+                      <span>LCA FORK POINT: #{diffResult.lca_node.id}</span>
+                      <span>shared depth = {diffResult.shared_prefix_depth}</span>
+                    </div>
+                    <p className="mt-1 text-[11px] text-zinc-300 line-clamp-2 font-sans">
+                      {diffResult.lca_node.preview || `(${diffResult.lca_node.node_type})`}
+                    </p>
+                  </div>
+
+                  {/* Side-by-Side Post-LCA Metrics Table */}
+                  <div className="rounded border border-zinc-800 bg-zinc-950 overflow-hidden font-mono text-[11px]">
+                    <div className="grid grid-cols-3 border-b border-zinc-800 bg-zinc-900/90 px-2.5 py-1.5 text-[10px] text-zinc-400">
+                      <span>METRIC (POST-LCA)</span>
+                      <span className="text-sky-400">A ({diffResult.branch_a.branch_label})</span>
+                      <span className="text-amber-400">B ({diffResult.branch_b.branch_label})</span>
+                    </div>
+                    <div className="divide-y divide-zinc-800/80">
+                      <div className="grid grid-cols-3 px-2.5 py-1.5">
+                        <span className="text-zinc-400">Providers</span>
+                        <span>{diffResult.branch_a.providers.join(', ') || '—'}</span>
+                        <span>{diffResult.branch_b.providers.join(', ') || '—'}</span>
+                      </div>
+                      <div className="grid grid-cols-3 px-2.5 py-1.5">
+                        <span className="text-zinc-400">Steps</span>
+                        <span>{diffResult.branch_a.step_count}</span>
+                        <span>{diffResult.branch_b.step_count}</span>
+                      </div>
+                      <div className="grid grid-cols-3 px-2.5 py-1.5">
+                        <span className="text-zinc-400">Latency</span>
+                        <span>{diffResult.branch_a.total_latency_ms}ms</span>
+                        <span>{diffResult.branch_b.total_latency_ms}ms</span>
+                      </div>
+                      <div className="grid grid-cols-3 px-2.5 py-1.5">
+                        <span className="text-zinc-400">Tokens</span>
+                        <span>{diffResult.branch_a.total_tokens}</span>
+                        <span>{diffResult.branch_b.total_tokens}</span>
+                      </div>
+                      <div className="grid grid-cols-3 px-2.5 py-1.5">
+                        <span className="text-zinc-400">Faults</span>
+                        <span className={diffResult.branch_a.fault_count ? 'text-red-400' : ''}>
+                          {diffResult.branch_a.fault_count}
+                        </span>
+                        <span className={diffResult.branch_b.fault_count ? 'text-red-400' : ''}>
+                          {diffResult.branch_b.fault_count}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-3 px-2.5 py-1.5">
+                        <span className="text-zinc-400">Tools</span>
+                        <span className="truncate" title={diffResult.branch_a.tools_called.join(' → ')}>
+                          {diffResult.branch_a.tools_called.join(' → ') || 'none'}
+                        </span>
+                        <span className="truncate" title={diffResult.branch_b.tools_called.join(' → ')}>
+                          {diffResult.branch_b.tools_called.join(' → ') || 'none'}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Side-by-Side Final Answers */}
+                  <div className="space-y-2">
+                    <div>
+                      <div className="font-mono text-[10px] uppercase text-sky-400 mb-1">
+                        Branch A Output (#{diffResult.branch_a.leaf_id})
+                      </div>
+                      <div className="bg-zinc-950 border border-sky-900/50 rounded p-2.5 whitespace-pre-wrap leading-relaxed text-zinc-200 max-h-40 overflow-y-auto">
+                        {diffResult.branch_a.final_answer || 'No final synthesis text.'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="font-mono text-[10px] uppercase text-amber-400 mb-1">
+                        Branch B Output (#{diffResult.branch_b.leaf_id})
+                      </div>
+                      <div className="bg-zinc-950 border border-amber-900/50 rounded p-2.5 whitespace-pre-wrap leading-relaxed text-zinc-200 max-h-40 overflow-y-auto">
+                        {diffResult.branch_b.final_answer || 'No final synthesis text.'}
+                      </div>
+                    </div>
+                  </div>
+                </>
+              )}
             </div>
           ) : selectedNode ? (
             <>

@@ -1,5 +1,5 @@
 ﻿import json
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -9,9 +9,9 @@ from sqlalchemy.orm.attributes import flag_modified
 
 from app.agents.stream_runner import serialize_node, stream_from_node
 from app.db.models import ExecutionNode, ResearchSession, SessionLocal, init_db
-from app.db.tree_store import append_node, create_session, get_session_tree
+from app.db.tree_store import append_node, compute_lca_diff, create_session, get_session_tree
 
-app = FastAPI(title="ChronoFork API", version="0.4.0")
+app = FastAPI(title="ChronoFork API", version="0.5.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -78,6 +78,21 @@ def get_tree(session_id: str, db: Session = Depends(get_db)):
         "session": {"id": session.id, "title": session.title, "created_at": session.created_at.isoformat()},
         "nodes": [serialize_node(n) for n in nodes],
     }
+
+@app.get("/api/sessions/{session_id}/diff")
+def diff_branches(
+    session_id: str,
+    node_a: str = Query(..., min_length=4, max_length=16),
+    node_b: str = Query(..., min_length=4, max_length=16),
+    db: Session = Depends(get_db),
+):
+    session = db.get(ResearchSession, session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found")
+    try:
+        return compute_lca_diff(db, session_id, node_a, node_b)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 @app.post("/api/sessions/stream")
 def start_session_stream(req: StartSessionRequest, db: Session = Depends(get_db)):
@@ -161,7 +176,6 @@ def resume_session_stream(session_id: str, req: ResumeRequest, db: Session = Dep
     if not paused_node or paused_node.session_id != session_id or paused_node.node_type != "assistant":
         raise HTTPException(status_code=400, detail="Invalid paused assistant node")
 
-    # Sync any operator-edited arguments back onto the assistant node's tool_calls
     updated_payload = dict(paused_node.payload)
     updated_payload["tool_calls"] = [
         {"id": tc["id"], "name": tc["name"], "args": tc.get("args", {})}
