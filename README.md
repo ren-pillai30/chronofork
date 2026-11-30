@@ -4,6 +4,8 @@ ChronoFork is an agent execution runtime and observability workspace that models
 
 # **Architecture Diagram**
 
+![ChronoFork Architecture Diagram](./assets/architecture_diagram.png)
+
 # **Tech Stack**
 
 |Layer|Technologies|Role in System|
